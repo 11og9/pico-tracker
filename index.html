@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pico Tracker</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  :root { --bg: #f4f4f2; --card: #ffffff; --text: #0b0b0b; --muted: #52514e; --accent: #2a78d6; --line: #e2e1dc; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #111110; --card: #1c1c1a; --text: #f0efec; --muted: #c3c2b7; --accent: #3987e5; --line: #2e2e2b; }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px 16px; background: var(--bg); color: var(--text);
+    font-family: -apple-system, "Segoe UI", sans-serif;
+  }
+  main { max-width: 900px; margin: 0 auto; display: grid; gap: 16px; }
+  header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+  h1 { margin: 0; font-size: 24px; }
+  .buttons { display: flex; gap: 8px; flex-wrap: wrap; }
+  #status { color: var(--muted); font-size: 14px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px; }
+  .label { color: var(--muted); font-size: 14px; }
+  .value { font-size: 44px; font-weight: 700; line-height: 1.1; margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .small { font-size: 26px; }
+  .unit { font-size: 18px; font-weight: 500; color: var(--muted); }
+  .sub { color: var(--muted); font-size: 13px; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  #map { height: 360px; border-radius: 14px; border: 1px solid var(--line); background: var(--card); }
+  button {
+    font-size: 16px; padding: 10px 20px; border: none; border-radius: 10px;
+    background: var(--accent); color: white; cursor: pointer;
+  }
+  button.secondary { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Pico Tracker</h1>
+    <div class="buttons">
+      <button id="connect">Connect Pico (USB)</button>
+      <button id="connectBle">Connect Pico (Bluetooth)</button>
+      <button id="demo" class="secondary">Demo</button>
+    </div>
+  </header>
+  <div id="status">Not connected. For USB, close Thonny first.</div>
+
+  <div class="cards">
+    <div class="card">
+      <div class="label">Steps</div>
+      <div class="value" id="steps">0</div>
+    </div>
+    <div class="card">
+      <div class="label">Temperature</div>
+      <div class="value"><span id="temp">--</span> <span class="unit">°C</span></div>
+      <div class="sub" id="tempNote">waiting for data</div>
+    </div>
+    <div class="card">
+      <div class="label">Humidity</div>
+      <div class="value"><span id="hum">--</span> <span class="unit">%</span></div>
+      <div class="sub">relative humidity</div>
+    </div>
+    <div class="card">
+      <div class="label">GPS</div>
+      <div class="value small" id="sats">-- satellites</div>
+      <div class="sub" id="coords">no fix yet</div>
+      <div class="sub" id="gpsTime">time: --</div>
+    </div>
+  </div>
+
+  <div id="map"></div>
+</main>
+
+<script>
+const START = [42.3384, -71.0882];   // map starts here until the GPS has a fix
+const $ = id => document.getElementById(id);
+
+// ---- Map ----
+let map, marker, line;
+const path = [];
+if (window.L) {
+  map = L.map("map").setView(START, 16);
+  L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}", {
+    maxZoom: 19, attribution: "Tiles &copy; Esri"
+  }).addTo(map);
+  line = L.polyline([], { color: "#2a78d6", weight: 4 }).addTo(map);
+} else {
+  $("map").textContent = "Map unavailable offline";
+}
+
+function showPosition(lat, lon) {
+  $("coords").textContent = lat.toFixed(6) + ", " + lon.toFixed(6);
+  if (!map) return;
+  if (!marker) {
+    marker = L.circleMarker([lat, lon], { radius: 8, color: "#2a78d6", fillOpacity: 1 }).addTo(map);
+    map.setView([lat, lon], 17);
+  }
+  marker.setLatLng([lat, lon]);
+  path.push([lat, lon]);
+  line.setLatLngs(path);
+  map.panTo([lat, lon]);
+}
+
+// GPS sends "ddmm.mmmm" (degrees + minutes). Turn it into plain degrees.
+function toDegrees(text, dir) {
+  const v = parseFloat(text);
+  const deg = Math.floor(v / 100);
+  let result = deg + (v - deg * 100) / 60;
+  if (dir === "S" || dir === "W") result = -result;
+  return result;
+}
+
+// ---- Understand one line printed by the Pico ----
+//   Steps: 14 | 22 C, 41 %          (or "| temp sensor not responding")
+//   GPS: 16:12:29 UTC | satellites: 07 | 4220.3047N 07105.2934W   (or "no fix yet")
+function handleLine(text) {
+  let m = text.match(/^Steps:\s*(\d+)\s*\|\s*(.*)$/);
+  if (m) {
+    $("steps").textContent = Number(m[1]).toLocaleString();
+    const w = m[2].match(/(-?\d+)\s*C,\s*(\d+)\s*%/);
+    if (w) {
+      $("temp").textContent = w[1];
+      $("hum").textContent = w[2];
+      $("tempNote").textContent = (w[1] * 9 / 5 + 32).toFixed(0) + " °F";
+    } else {
+      $("temp").textContent = "--";
+      $("hum").textContent = "--";
+      $("tempNote").textContent = "sensor not responding";
+    }
+    return;
+  }
+  m = text.match(/^GPS:\s*(.*?)\s*\|\s*satellites:\s*(\d+)\s*\|\s*(.*)$/);
+  if (m) {
+    $("gpsTime").textContent = "time: " + m[1];
+    $("sats").textContent = Number(m[2]) + " satellites";
+    const p = m[3].trim().match(/^(\d+\.\d+)([NS])\s+(\d+\.\d+)([EW])/);
+    if (p) showPosition(toDegrees(p[1], p[2]), toDegrees(p[3], p[4]));
+    else $("coords").textContent = "no fix yet – needs open sky";
+  }
+}
+
+// Text arrives in pieces; collect it and handle each full line
+let buffer = "";
+function feed(chunk, how) {
+  buffer += chunk;
+  const lines = buffer.split("\n");
+  buffer = lines.pop();                 // keep the unfinished last line
+  for (const l of lines) {
+    handleLine(l.trim());
+    $("status").textContent = "Connected over " + how + " – live data from the Pico";
+  }
+}
+
+// ---- Real data: read the Pico over USB (Chrome/Edge only) ----
+$("connect").onclick = async () => {
+  if (!navigator.serial) {
+    $("status").textContent = "This browser can't read USB. Use Chrome or Edge.";
+    return;
+  }
+  stopDemo();
+  try {
+    const port = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x2E8A }] });  // Raspberry Pi
+    await port.open({ baudRate: 115200 });
+    await port.setSignals({ dataTerminalReady: true });
+    $("status").textContent = "Connected over USB – waiting for data…";
+
+    const reader = port.readable.pipeThrough(new TextDecoderStream()).getReader();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      feed(value, "USB");
+    }
+  } catch (err) {
+    $("status").textContent = "Couldn't connect: " + err.message + " (is Thonny still open?)";
+  }
+};
+
+// ---- Real data: Bluetooth (Chrome/Edge only) ----
+const SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+const CHANNEL = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
+
+$("connectBle").onclick = async () => {
+  if (!navigator.bluetooth) {
+    $("status").textContent = "This browser doesn't support Bluetooth. Use Chrome or Edge.";
+    return;
+  }
+  stopDemo();
+  try {
+    const device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: "PicoTracker" }],
+      optionalServices: [SERVICE]
+    });
+    $("status").textContent = "Connecting over Bluetooth…";
+    device.addEventListener("gattserverdisconnected", () => $("status").textContent = "Bluetooth disconnected");
+
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE);
+    const channel = await service.getCharacteristic(CHANNEL);
+    const decoder = new TextDecoder();
+    channel.addEventListener("characteristicvaluechanged", e => feed(decoder.decode(e.target.value), "Bluetooth"));
+    await channel.startNotifications();
+    $("status").textContent = "Connected over Bluetooth – waiting for data…";
+  } catch (err) {
+    $("status").textContent = "Couldn't connect: " + err.message;
+  }
+};
+
+// ---- Demo: made-up data for showing the page indoors ----
+let demoTimer = null, demoSteps = 0;
+function stopDemo() { clearInterval(demoTimer); demoTimer = null; $("demo").textContent = "Demo"; }
+
+$("demo").onclick = () => {
+  if (demoTimer) { stopDemo(); $("status").textContent = "Demo stopped"; return; }
+  $("demo").textContent = "Stop demo";
+  $("status").textContent = "Demo – simulated data, not from the Pico";
+  let temp = 21.5, hum = 45;
+  demoTimer = setInterval(() => {
+    demoSteps += 2 + Math.floor(Math.random() * 3);
+    temp += (Math.random() - 0.5) * 0.2;
+    hum += (Math.random() - 0.5) * 0.6;
+    const angle = demoSteps * 0.75 / 150;   // walk a ~150 m circle
+    const lat = START[0] + (150 / 111320) * Math.sin(angle);
+    const lon = START[1] + (150 / 82300) * (1 - Math.cos(angle));
+    const latText = (Math.floor(lat) * 100 + (lat % 1) * 60).toFixed(4) + "N";
+    const lonText = (Math.floor(-lon) * 100 + ((-lon) % 1) * 60).toFixed(4).padStart(10, "0") + "W";
+    const now = new Date().toISOString().slice(11, 19);
+    handleLine("Steps: " + demoSteps + " | " + Math.round(temp) + " C, " + Math.round(hum) + " %");
+    handleLine("GPS: " + now + " UTC | satellites: 08 | " + latText + " " + lonText);
+  }, 1000);
+};
+</script>
+</body>
+</html>
